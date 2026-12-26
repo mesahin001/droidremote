@@ -1,6 +1,6 @@
 [package]
 name = "droidremote"
-version = "0.1.0"
+version = "0.2.0"
 description = "Native Android & Android TV remote screen viewer, screenshot capture, and ADB device manager"
 authors = ["DroidRemote Contributors"]
 edition = "2021"
