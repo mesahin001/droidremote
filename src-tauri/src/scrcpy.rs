@@ -385,11 +385,34 @@ mod tests {
     #[ignore = "Requires a live device: set DROIDREMOTE_TEST_HOST. Only watches, sends no input"]
     async fn live_video() {
         let host = std::env::var("DROIDREMOTE_TEST_HOST").expect("set DROIDREMOTE_TEST_HOST");
+        let port = std::env::var("DROIDREMOTE_TEST_PORT").map_or(5555, |p| p.parse().unwrap());
         let key_dir = std::env::temp_dir().join("droidremote_test_keys");
-        let mut session = start(&host, 5555, &key_dir, "720p").await.unwrap();
-        for _ in 0..3 {
-            let p = timeout(Duration::from_secs(10), session.next_packet()).await.unwrap().unwrap();
-            println!("packet flags {:02x}, {} bytes", p[0], p.len());
+        let mut session = start(&host, port, &key_dir, "720p").await.unwrap();
+        let (mut frames, mut bytes) = (0, 0);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while let Ok(packet) = tokio::time::timeout_at(deadline, session.next_packet()).await {
+            let packet = packet.unwrap();
+            if packet[0] & 0x80 != 0 {
+                let size = |i: usize| u32::from_be_bytes(packet[i..i + 4].try_into().unwrap());
+                println!("video {}x{}", size(4), size(8));
+            } else if packet[0] & 0x40 == 0 {
+                frames += 1;
+                bytes += packet.len();
+            }
         }
+        println!("{frames} frames, {bytes} bytes in 10 s");
+        assert!(frames > 0);
+
+        // The server must stop and delete itself after the viewer closes.
+        drop(session);
+        sleep(Duration::from_secs(3)).await;
+        let mut conn = AdbConnection::connect(&host, port, Some(&key_dir)).await.unwrap();
+        let info = conn.shell("getprop ro.product.model; getprop ro.build.version.sdk").await.unwrap();
+        println!("model / sdk: {}", info.trim().replace('\n', " / "));
+        let left = conn
+            .shell("ls /data/local/tmp | grep droidremote; ps -A -o ARGS | grep '[c]om.genymobile.scrcpy'")
+            .await
+            .unwrap();
+        assert_eq!(left.trim(), "", "server left behind");
     }
 }
