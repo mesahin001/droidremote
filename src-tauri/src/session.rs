@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window, WindowEvent};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -16,6 +17,7 @@ use crate::adb::{
     escape_android_input_text, fetch_device_info, list_apps, probe_adb_banner, AdbConnection,
 };
 use crate::models::{AppEntry, DeviceConfig, DeviceInfo, ViewerLaunchInfo};
+use crate::scrcpy::{self, ControlMessage};
 use crate::stream::{StreamServer, StreamTarget};
 
 const VIEWER_LABEL_PREFIX: &str = "viewer-";
@@ -26,6 +28,21 @@ pub struct SessionState {
     sessions: Mutex<HashMap<String, DeviceConfig>>,
     stream_server: tokio::sync::OnceCell<Arc<StreamServer>>,
     adb_pool: tokio::sync::Mutex<HashMap<(String, u16), AdbConnection>>,
+    scrcpy_counter: AtomicU64,
+    scrcpy: Mutex<HashMap<String, ScrcpyHandle>>,
+}
+
+/// A running scrcpy stream of one viewer window. Dropping it ends the stream.
+struct ScrcpyHandle {
+    id: u64,
+    control: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ScrcpyHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl SessionState {
@@ -159,6 +176,9 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
             tauri::async_runtime::spawn(async move {
                 let state = app_clone.state::<SessionState>();
                 if let Ok(mut guard) = state.sessions.lock() {
+                    guard.remove(&label_clone);
+                }
+                if let Ok(mut guard) = state.scrcpy.lock() {
                     guard.remove(&label_clone);
                 }
                 if let Some(srv) = state.stream_server.get() {
@@ -514,4 +534,69 @@ pub async fn adb_shell_exec(
     }
     let key_dir = key_dir_for(&app)?;
     state.run_adb_shell(&host, port, &key_dir, trimmed).await
+}
+
+/// Starts the temporary scrcpy server and forwards its packets to the viewer.
+/// Each message is a 12-byte scrcpy header plus payload; a 1-byte message means the end.
+#[tauri::command]
+pub async fn scrcpy_start(
+    app: AppHandle,
+    state: tauri::State<'_, SessionState>,
+    session_id: String,
+    quality: String,
+    on_packet: Channel<InvokeResponseBody>,
+) -> Result<(), String> {
+    scrcpy_stop(state.clone(), session_id.clone())?;
+    let device = get_session_device(state.clone(), session_id.clone())?;
+    let key_dir = key_dir_for(&app)?;
+    let session = scrcpy::start(&device.host, device.port, &key_dir, &quality).await?;
+
+    let id = state.scrcpy_counter.fetch_add(1, Ordering::Relaxed);
+    let control = session.control_sender();
+    let mut sessions = state.scrcpy.lock().map_err(|_| "Oturum kilidi alınamadı".to_string())?;
+    // The window may have been closed while the server was starting.
+    get_session_device(state.clone(), session_id.clone())?;
+
+    let app_task = app.clone();
+    let label = session_id.clone();
+    let task = tokio::spawn(async move {
+        let mut session = session;
+        while let Ok(packet) = session.next_packet().await {
+            if on_packet.send(InvokeResponseBody::Raw(packet)).is_err() {
+                break;
+            }
+        }
+        let _ = on_packet.send(InvokeResponseBody::Raw(vec![0]));
+        if let Ok(mut guard) = app_task.state::<SessionState>().scrcpy.lock() {
+            if guard.get(&label).is_some_and(|h| h.id == id) {
+                guard.remove(&label);
+            }
+        }
+    });
+    sessions.insert(session_id, ScrcpyHandle { id, control, task });
+    Ok(())
+}
+
+/// Queues an input event. Returns false when no scrcpy stream is active.
+/// Not async on purpose: sync commands run in order, so touch events cannot overtake each other.
+#[tauri::command]
+pub fn scrcpy_input(
+    state: tauri::State<'_, SessionState>,
+    session_id: String,
+    message: ControlMessage,
+) -> Result<bool, String> {
+    let guard = state.scrcpy.lock().map_err(|_| "Oturum kilidi alınamadı".to_string())?;
+    Ok(guard
+        .get(&session_id)
+        .is_some_and(|h| message.encode().into_iter().all(|m| h.control.send(m).is_ok())))
+}
+
+#[tauri::command]
+pub fn scrcpy_stop(state: tauri::State<'_, SessionState>, session_id: String) -> Result<(), String> {
+    state
+        .scrcpy
+        .lock()
+        .map_err(|_| "Oturum kilidi alınamadı".to_string())?
+        .remove(&session_id);
+    Ok(())
 }

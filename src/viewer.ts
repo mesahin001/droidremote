@@ -14,9 +14,13 @@ import {
   adbUninstallApp,
   closeViewerWindow,
   getSessionDevice,
+  scrcpyInput,
+  scrcpyStart,
+  scrcpyStop,
   toggleViewerFullscreen,
 } from "./api";
-import type { AppEntry, DeviceConfig, DeviceInfo, StreamQuality } from "./types";
+import { canDecodeH264, ScrcpyPlayer } from "./scrcpy";
+import type { AppEntry, ControlMessage, DeviceConfig, DeviceInfo, StreamQuality } from "./types";
 
 type TabId = "remote" | "device" | "apps" | "shell";
 
@@ -60,6 +64,8 @@ const V_I18N = {
     shellRun: "Çalıştır",
     shotSaved: (path: string) => `Ekran görüntüsü kaydedildi: ${path}`,
     errAction: (e: string) => `İşlem hatası: ${e}`,
+    liveFallback: (e: string) => `Hızlı görüntü açılamadı, eski yönteme geçildi: ${e}`,
+    streamEnded: "akış kapandı",
     loading: "Yükleniyor...",
     noApps: "Uygulama bulunamadı.",
     modeNoFfmpeg: "ffmpeg yok — Snapshot akışı aktif",
@@ -95,6 +101,8 @@ const V_I18N = {
     shellRun: "Run",
     shotSaved: (path: string) => `Screenshot saved: ${path}`,
     errAction: (e: string) => `Action failed: ${e}`,
+    liveFallback: (e: string) => `Fast video failed, using the old method: ${e}`,
+    streamEnded: "stream closed",
     loading: "Loading...",
     noApps: "No packages found.",
     modeNoFfmpeg: "ffmpeg unavailable — Snapshot stream active",
@@ -155,7 +163,7 @@ function buildMediaUrl(): string {
 }
 
 function mapPointerToDevice(
-  img: HTMLImageElement,
+  img: HTMLElement,
   clientX: number,
   clientY: number
 ): { x: number; y: number } {
@@ -225,13 +233,91 @@ function updateToolbarButtons() {
   }
 }
 
-function reloadStream() {
+// Low-latency stream state. `player` is set only while scrcpy video is shown.
+let player: ScrcpyPlayer | null = null;
+let streamRun = 0;
+let h264Supported = false;
+
+function showSurface(live: boolean) {
+  document.getElementById("screen-canvas")?.classList.toggle("hidden", !live);
+  document.getElementById("screen-img")?.classList.toggle("hidden", live);
+}
+
+function showFallback() {
+  player?.close();
+  player = null;
   streamBust = Date.now();
   const img = document.getElementById("screen-img") as HTMLImageElement | null;
-  if (img) {
-    img.src = buildMediaUrl();
+  if (img) img.src = buildMediaUrl();
+  showSurface(false);
+}
+
+async function startLive() {
+  const run = ++streamRun;
+  const canvas = document.getElementById("screen-canvas") as HTMLCanvasElement | null;
+  const img = document.getElementById("screen-img") as HTMLImageElement | null;
+  player?.close();
+  player = null;
+  if (!canvas || !h264Supported || currentQuality === "snapshot") {
+    await scrcpyStop(sessionId).catch(() => {});
+    if (run === streamRun) showFallback();
+    return;
   }
+
+  // Stop the old MJPEG stream before the new one starts.
+  img?.removeAttribute("src");
+  showSurface(true);
+  const startedAt = Date.now();
+  const failed = (reason: string) => {
+    if (run !== streamRun) return;
+    streamRun++;
+    void scrcpyStop(sessionId).catch(() => {});
+    showToast(vt.liveFallback(reason), "error");
+    showFallback();
+  };
+  const next = new ScrcpyPlayer(canvas, () => void scrcpyInput(sessionId, { type: "resetVideo" }), failed);
+  player = next;
+  try {
+    await scrcpyStart(sessionId, currentQuality, (packet) => {
+      if (run !== streamRun) return;
+      if (packet) {
+        next.push(packet);
+      } else if (Date.now() - startedAt > 10_000) {
+        void startLive(); // It worked before, so reconnect.
+      } else {
+        failed(vt.streamEnded);
+      }
+    });
+  } catch (err) {
+    failed(String(err));
+  }
+}
+
+function reloadStream() {
+  void startLive();
   updateToolbarButtons();
+}
+
+/** Sends input over the open scrcpy connection, or runs `fallback` when there is none. */
+async function sendInput(message: ControlMessage, fallback: () => Promise<unknown>) {
+  try {
+    if (player && (await scrcpyInput(sessionId, message))) return;
+    await fallback();
+  } catch (err) {
+    showToast(vt.errAction(String(err)), "error");
+  }
+}
+
+function sendKey(keycode: number) {
+  if (!device) return;
+  const { host, port } = device;
+  void sendInput({ type: "key", keycode }, () => adbInputKeyevent(host, port, keycode));
+}
+
+function sendText(text: string): Promise<void> {
+  if (!device) return Promise.resolve();
+  const { host, port } = device;
+  return sendInput({ type: "text", text }, () => adbInputText(host, port, text));
 }
 
 function renderSidebarBody() {
@@ -281,11 +367,7 @@ function renderSidebarBody() {
 
     body.querySelectorAll<HTMLButtonElement>("[data-key]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (!device) return;
-        const code = Number(btn.dataset.key);
-        void adbInputKeyevent(device.host, device.port, code).catch((e) =>
-          showToast(vt.errAction(String(e)), "error")
-        );
+        sendKey(Number(btn.dataset.key));
       });
     });
 
@@ -295,11 +377,9 @@ function renderSidebarBody() {
       const input = document.getElementById("remote-text-input") as HTMLInputElement | null;
       const val = input?.value ?? "";
       if (!val) return;
-      void adbInputText(device.host, device.port, val)
-        .then(() => {
-          if (input) input.value = "";
-        })
-        .catch((err) => showToast(vt.errAction(String(err)), "error"));
+      void sendText(val).then(() => {
+        if (input) input.value = "";
+      });
     });
     return;
   }
@@ -335,10 +415,7 @@ function renderSidebarBody() {
     document.getElementById("btn-refresh-info")?.addEventListener("click", () => void refreshDeviceInfo());
     body.querySelectorAll<HTMLButtonElement>("[data-key]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (!device) return;
-        void adbInputKeyevent(device.host, device.port, Number(btn.dataset.key)).catch((e) =>
-          showToast(vt.errAction(String(e)), "error")
-        );
+        sendKey(Number(btn.dataset.key));
       });
     });
     document.getElementById("btn-reboot")?.addEventListener("click", () => {
@@ -508,7 +585,7 @@ function renderViewer() {
       <header class="viewer-toolbar">
         <div class="viewer-title-group">
           <span class="viewer-device-name">${escapeHtml(device.name)}</span>
-          <span class="viewer-device-meta" id="viewer-meta">${escapeHtml(device.host)}:${device.port}${!ffmpegAvailable ? ` · ${vt.modeNoFfmpeg}` : ""}</span>
+          <span class="viewer-device-meta" id="viewer-meta">${escapeHtml(device.host)}:${device.port}${!ffmpegAvailable && !h264Supported ? ` · ${vt.modeNoFfmpeg}` : ""}</span>
         </div>
         <div class="viewer-toolbar-actions">
           <select class="form-select viewer-select" id="sel-quality">
@@ -527,7 +604,8 @@ function renderViewer() {
 
       <div class="viewer-main">
         <div class="screen-stage" id="screen-stage" tabindex="0">
-          <img class="screen-img" id="screen-img" src="${buildMediaUrl()}" alt="Android Screen" draggable="false" />
+          <img class="screen-img hidden" id="screen-img" alt="Android Screen" draggable="false" />
+          <canvas class="screen-img hidden" id="screen-canvas"></canvas>
           <div class="screen-overlay-hint">${vt.hintStream}</div>
         </div>
 
@@ -623,6 +701,9 @@ function bindViewerEvents() {
     { passive: false }
   );
 
+  const canvas = document.getElementById("screen-canvas") as HTMLCanvasElement | null;
+  if (canvas) bindLiveTouch(canvas);
+
   const stage = document.getElementById("screen-stage");
   stage?.addEventListener("keydown", (e) => {
     if (!device) return;
@@ -652,19 +733,80 @@ function bindViewerEvents() {
 
     if (keyMap[e.key] !== undefined) {
       e.preventDefault();
-      void adbInputKeyevent(device.host, device.port, keyMap[e.key]);
+      sendKey(keyMap[e.key]);
     } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
-      void adbInputText(device.host, device.port, e.key);
+      void sendText(e.key);
     }
   });
+}
+
+/** Sends real touch events, so dragging follows the finger. */
+function bindLiveTouch(canvas: HTMLCanvasElement) {
+  let pressed = false;
+  let pendingMove: PointerEvent | null = null;
+
+  const position = (e: MouseEvent) => {
+    if (!player?.width || !player.height) return null;
+    const { width, height } = player;
+    const rect = canvas.getBoundingClientRect();
+    const scale = (value: number, size: number, max: number) =>
+      Math.max(0, Math.min(max - 1, Math.round((value / Math.max(1, size)) * max)));
+    return {
+      x: scale(e.clientX - rect.left, rect.width, width),
+      y: scale(e.clientY - rect.top, rect.height, height),
+      width,
+      height,
+    };
+  };
+  const touch = (action: 0 | 1 | 2, e: PointerEvent) => {
+    const pos = position(e);
+    if (pos) void sendInput({ type: "touch", action, ...pos }, async () => {});
+  };
+  const flushMove = () => {
+    if (pendingMove && pressed) touch(2, pendingMove);
+    pendingMove = null;
+  };
+
+  canvas.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    document.getElementById("screen-stage")?.focus();
+    canvas.setPointerCapture(e.pointerId);
+    pressed = true;
+    touch(0, e);
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!pressed) return;
+    // At most one move per displayed frame.
+    if (!pendingMove) requestAnimationFrame(flushMove);
+    pendingMove = e;
+  });
+  const release = (e: PointerEvent) => {
+    if (!pressed) return;
+    flushMove();
+    pressed = false;
+    touch(1, e);
+  };
+  canvas.addEventListener("pointerup", release);
+  canvas.addEventListener("pointercancel", release);
+  canvas.addEventListener(
+    "wheel",
+    (e) => {
+      e.preventDefault();
+      const pos = position(e);
+      if (pos) void sendInput({ type: "scroll", ...pos, amount: e.deltaY > 0 ? -1 : 1 }, async () => {});
+    },
+    { passive: false }
+  );
 }
 
 async function initViewer() {
   try {
     device = await getSessionDevice(sessionId);
     currentQuality = device.stream_quality;
+    h264Supported = await canDecodeH264();
     renderViewer();
+    void startLive();
     void refreshDeviceInfo();
   } catch (err) {
     const root = document.getElementById("viewer-app");

@@ -2,6 +2,7 @@ mod adb;
 mod discovery;
 mod models;
 mod network;
+mod scrcpy;
 mod session;
 mod storage;
 mod stream;
@@ -46,6 +47,9 @@ pub fn run() {
             session::adb_uninstall_app,
             session::adb_install_apk_bytes,
             session::adb_shell_exec,
+            session::scrcpy_start,
+            session::scrcpy_input,
+            session::scrcpy_stop,
         ])
         .run(tauri::generate_context!())
         .expect("DroidRemote çalıştırılırken hata oluştu");

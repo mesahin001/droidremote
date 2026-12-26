@@ -9,7 +9,7 @@ use rand::rngs::OsRng;
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
 use rsa::traits::PublicKeyParts;
 use rsa::{BigUint, Pkcs1v15Sign, RsaPrivateKey};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -31,6 +31,8 @@ const AUTH_RSAPUBLICKEY: u32 = 3;
 
 const CONNECT_TIMEOUT_MS: u64 = 4000;
 const IO_TIMEOUT_MS: u64 = 15000;
+// A static screen sends no video packets, so open streams must tolerate long silences.
+const STREAM_IDLE_MS: u64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone)]
 pub struct AdbBanner {
@@ -60,8 +62,8 @@ fn checksum(data: &[u8]) -> u32 {
     data.iter().fold(0u32, |acc, &b| acc.wrapping_add(b as u32))
 }
 
-async fn send_packet(
-    stream: &mut TcpStream,
+async fn send_packet<S: AsyncWrite + Unpin>(
+    stream: &mut S,
     command: u32,
     arg0: u32,
     arg1: u32,
@@ -92,7 +94,10 @@ async fn send_packet(
     Ok(())
 }
 
-async fn recv_packet(stream: &mut TcpStream, read_timeout_ms: u64) -> Result<AdbPacket, String> {
+async fn recv_packet<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    read_timeout_ms: u64,
+) -> Result<AdbPacket, String> {
     let mut header = [0u8; 24];
     timeout(Duration::from_millis(read_timeout_ms), stream.read_exact(&mut header))
         .await
@@ -222,6 +227,24 @@ fn encode_android_pubkey(key: &RsaPrivateKey) -> Vec<u8> {
     let mut encoded = B64.encode(&raw).into_bytes();
     encoded.extend_from_slice(b" droidremote@desktop\0");
     encoded
+}
+
+/// Aborts the background tasks (and so closes the ADB connection) when dropped.
+pub struct TaskGuard(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+/// A long-lived, bidirectional ADB service stream. `rx` ends when the device closes it.
+pub struct AdbStream {
+    pub rx: mpsc::Receiver<Vec<u8>>,
+    pub tx: mpsc::UnboundedSender<Vec<u8>>,
+    pub guard: TaskGuard,
 }
 
 pub struct AdbConnection {
@@ -420,6 +443,86 @@ impl AdbConnection {
             }
         }
         Ok(())
+    }
+
+    /// Tries to open a service. Returns `None` when the device refuses it.
+    pub async fn try_open(&mut self, service: &str) -> Result<Option<(u32, u32)>, String> {
+        let local_id = self.next_local_id;
+        self.next_local_id = self.next_local_id.wrapping_add(1).max(1);
+        let svc = format!("{service}\0");
+        send_packet(&mut self.stream, CMD_OPEN, local_id, 0, svc.as_bytes()).await?;
+        loop {
+            let pkt = recv_packet(&mut self.stream, IO_TIMEOUT_MS).await?;
+            if pkt.arg1 != local_id {
+                continue;
+            }
+            match pkt.command {
+                CMD_OKAY => return Ok(Some((local_id, pkt.arg0))),
+                CMD_CLSE => return Ok(None),
+                _ => {}
+            }
+        }
+    }
+
+    /// Turns the connection into a bidirectional stream for a service opened by `try_open`.
+    pub fn into_stream(self, (local_id, remote_id): (u32, u32)) -> AdbStream {
+        let (mut reader, mut writer) = self.stream.into_split();
+        let (packet_tx, mut packet_rx) = mpsc::channel::<AdbPacket>(4);
+        let (in_tx, rx) = mpsc::channel::<Vec<u8>>(16);
+        let (tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+        // Reading lives in its own task because a partial packet read cannot be cancelled safely.
+        let read_task = tokio::spawn(async move {
+            while let Ok(pkt) = recv_packet(&mut reader, STREAM_IDLE_MS).await {
+                if packet_tx.send(pkt).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let pump_task = tokio::spawn(async move {
+            // ADB allows one unacknowledged write at a time.
+            let mut can_write = true;
+            let mut out_open = true;
+            loop {
+                tokio::select! {
+                    pkt = packet_rx.recv() => {
+                        let Some(pkt) = pkt else { break };
+                        if pkt.arg1 != local_id {
+                            continue;
+                        }
+                        match pkt.command {
+                            CMD_OKAY => can_write = true,
+                            CMD_WRTE => {
+                                // The receiver may be gone for write-only streams: still acknowledge.
+                                let _ = in_tx.send(pkt.data).await;
+                                if send_packet(&mut writer, CMD_OKAY, local_id, remote_id, &[]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            CMD_CLSE => break,
+                            _ => {}
+                        }
+                    }
+                    msg = out_rx.recv(), if can_write && out_open => {
+                        match msg {
+                            Some(data) => {
+                                can_write = false;
+                                if send_packet(&mut writer, CMD_WRTE, local_id, remote_id, &data).await.is_err() {
+                                    break;
+                                }
+                            }
+                            None => out_open = false,
+                        }
+                    }
+                }
+            }
+        });
+
+        AdbStream {
+            rx,
+            tx,
+            guard: TaskGuard(vec![read_task, pump_task]),
+        }
     }
 
     pub async fn shell(&mut self, cmd: &str) -> Result<String, String> {

@@ -60,3 +60,10 @@ export interface ViewerLaunchInfo {
   token: string;
   ffmpeg_available: boolean;
 }
+
+export type ControlMessage =
+  | { type: "key"; keycode: number }
+  | { type: "text"; text: string }
+  | { type: "touch"; action: 0 | 1 | 2; x: number; y: number; width: number; height: number }
+  | { type: "scroll"; x: number; y: number; width: number; height: number; amount: number }
+  | { type: "resetVideo" };

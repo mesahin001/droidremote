@@ -1,6 +1,7 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   AppEntry,
+  ControlMessage,
   DeviceConfig,
   DeviceInfo,
   DeviceStatus,
@@ -135,4 +136,26 @@ export async function adbShellExec(
   command: string
 ): Promise<string> {
   return invoke<string>("adb_shell_exec", { host, port, command });
+}
+
+/** Starts the low-latency stream. `onPacket` gets raw scrcpy packets, then null when it ends. */
+export async function scrcpyStart(
+  sessionId: string,
+  quality: string,
+  onPacket: (packet: Uint8Array | null) => void
+): Promise<void> {
+  const channel = new Channel<ArrayBuffer | number[]>((data) => {
+    const packet = new Uint8Array(data);
+    onPacket(packet.length > 1 ? packet : null);
+  });
+  return invoke<void>("scrcpy_start", { sessionId, quality, onPacket: channel });
+}
+
+/** Resolves to false when no low-latency stream is running. */
+export async function scrcpyInput(sessionId: string, message: ControlMessage): Promise<boolean> {
+  return invoke<boolean>("scrcpy_input", { sessionId, message });
+}
+
+export async function scrcpyStop(sessionId: string): Promise<void> {
+  return invoke<void>("scrcpy_stop", { sessionId });
 }
